@@ -1,0 +1,153 @@
+"""
+alerts.py - Alert engine for the network monitoring system.
+
+Responsibilities:
+  • Deduplication via per-device cooldown tracking
+  • Saving alerts to SQLite
+  • Extensible notification hooks (Telegram / email stubs)
+  • Console logging for immediate feedback
+"""
+
+import time
+import logging
+from typing import Optional
+import database as db
+
+logger = logging.getLogger("alerts")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+
+# ── Cooldown registry ──────────────────────────────────────────────────────────
+# Key: (device_name, alert_type) → unix timestamp of last fired alert
+_cooldown_registry: dict[tuple, float] = {}
+
+
+def _is_on_cooldown(device_name: str, alert_type: str,
+                    cooldown_seconds: int) -> bool:
+    """Return True if this alert was fired recently (within cooldown window)."""
+    key = (device_name, alert_type)
+    last_fired = _cooldown_registry.get(key, 0)
+    return (time.time() - last_fired) < cooldown_seconds
+
+
+def _mark_fired(device_name: str, alert_type: str):
+    """Record that an alert was just fired."""
+    _cooldown_registry[(device_name, alert_type)] = time.time()
+
+
+# ── Core alert dispatcher ──────────────────────────────────────────────────────
+
+def fire_alert(
+    device_name:     str,
+    device_ip:       str,
+    alert_type:      str,
+    severity:        str,
+    message:         str,
+    metric_value:    Optional[float] = None,
+    threshold:       Optional[float] = None,
+    cooldown_seconds: int = 300,
+):
+    """
+    Fire an alert if not suppressed by the cooldown window.
+
+    Saves to database and logs to console.
+    Provides stub hooks for Telegram and email integrations.
+    """
+    if _is_on_cooldown(device_name, alert_type, cooldown_seconds):
+        return  # Suppress duplicate within cooldown period
+
+    # Persist to database
+    db.insert_alert(
+        device_name=device_name,
+        device_ip=device_ip,
+        alert_type=alert_type,
+        severity=severity,
+        message=message,
+        metric_value=metric_value,
+        threshold=threshold,
+    )
+    _mark_fired(device_name, alert_type)
+
+    # Console log
+    log_fn = logger.critical if severity == "critical" else logger.warning
+    log_fn(f"[ALERT][{severity.upper()}] {alert_type} — {message}")
+
+    # ── Notification stubs ─────────────────────────────────────────────────
+    _send_telegram(alert_type, severity, message)
+    _send_email(alert_type, severity, message)
+
+
+def process_anomalies(
+    device_name:     str,
+    device_ip:       str,
+    anomalies:       list[dict],
+    cooldown_seconds: int = 300,
+):
+    """
+    Iterate the anomaly list produced by anomaly.analyze() and fire each alert.
+    """
+    for anomaly in anomalies:
+        fire_alert(
+            device_name=device_name,
+            device_ip=device_ip,
+            alert_type=anomaly["type"],
+            severity=anomaly["severity"],
+            message=anomaly["message"],
+            metric_value=anomaly.get("metric_value"),
+            threshold=anomaly.get("threshold"),
+            cooldown_seconds=cooldown_seconds,
+        )
+
+
+# ── Notification stubs (extend for production) ─────────────────────────────────
+
+def _send_telegram(alert_type: str, severity: str, message: str):
+    """
+    Stub: Send alert via Telegram Bot API.
+
+    To activate, set TELEGRAM_TOKEN and TELEGRAM_CHAT_ID environment variables
+    and uncomment the requests call below.
+
+    Example:
+        import os, requests
+        token   = os.getenv("TELEGRAM_TOKEN")
+        chat_id = os.getenv("TELEGRAM_CHAT_ID")
+        if token and chat_id:
+            text = f"🚨 [{severity.upper()}] {alert_type}\\n{message}"
+            requests.post(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                json={"chat_id": chat_id, "text": text},
+                timeout=5,
+            )
+    """
+    pass  # Not yet configured
+
+
+def _send_email(alert_type: str, severity: str, message: str):
+    """
+    Stub: Send alert via SMTP email.
+
+    To activate, configure SMTP settings and uncomment the smtplib block.
+
+    Example:
+        import smtplib, os
+        from email.mime.text import MIMEText
+        smtp_host = os.getenv("SMTP_HOST", "smtp.gmail.com")
+        smtp_port = int(os.getenv("SMTP_PORT", 587))
+        smtp_user = os.getenv("SMTP_USER")
+        smtp_pass = os.getenv("SMTP_PASS")
+        to_addr   = os.getenv("ALERT_EMAIL")
+        if all([smtp_host, smtp_user, smtp_pass, to_addr]):
+            msg = MIMEText(message)
+            msg["Subject"] = f"[{severity.upper()}] {alert_type}"
+            msg["From"]    = smtp_user
+            msg["To"]      = to_addr
+            with smtplib.SMTP(smtp_host, smtp_port) as server:
+                server.starttls()
+                server.login(smtp_user, smtp_pass)
+                server.sendmail(smtp_user, to_addr, msg.as_string())
+    """
+    pass  # Not yet configured

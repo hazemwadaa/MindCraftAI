@@ -1,0 +1,301 @@
+"""
+database.py - SQLite database operations for the network monitoring system.
+Handles all schema creation, data insertion, and querying.
+"""
+
+import sqlite3
+import threading
+from datetime import datetime
+from typing import Optional
+from contextlib import contextmanager
+
+
+DB_PATH = "monitoring.db"
+
+# Thread-local storage for database connections
+_local = threading.local()
+
+
+@contextmanager
+def get_connection():
+    """
+    Provide a thread-safe database connection using a context manager.
+    Each thread gets its own connection to avoid SQLite threading issues.
+    """
+    if not hasattr(_local, "conn") or _local.conn is None:
+        _local.conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        _local.conn.row_factory = sqlite3.Row  # Access columns by name
+        _local.conn.execute("PRAGMA journal_mode=WAL")  # Better concurrency
+        _local.conn.execute("PRAGMA synchronous=NORMAL")
+
+    try:
+        yield _local.conn
+    except Exception:
+        _local.conn.rollback()
+        raise
+
+
+def init_database():
+    """
+    Initialize the SQLite database with all required tables.
+    Called once at startup.
+    """
+    with get_connection() as conn:
+        cursor = conn.cursor()
+
+        # ── Devices table ─────────────────────────────────────────────────────
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS devices (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                name        TEXT    NOT NULL UNIQUE,
+                ip          TEXT    NOT NULL,
+                type        TEXT    NOT NULL CHECK(type IN ('camera', 'server')),
+                description TEXT,
+                tags        TEXT,
+                created_at  TEXT    DEFAULT (datetime('now')),
+                updated_at  TEXT    DEFAULT (datetime('now'))
+            )
+        """)
+
+        # ── Device metrics table ───────────────────────────────────────────────
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS device_metrics (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp     TEXT    NOT NULL DEFAULT (datetime('now')),
+                device_name   TEXT    NOT NULL,
+                device_ip     TEXT    NOT NULL,
+                device_type   TEXT    NOT NULL,
+                status        TEXT    NOT NULL CHECK(status IN ('online', 'offline', 'degraded')),
+                latency_ms    REAL,
+                cpu_percent   REAL,
+                ram_percent   REAL,
+                disk_percent  REAL,
+                uptime_seconds REAL,
+                net_bytes_sent REAL,
+                net_bytes_recv REAL,
+                rtsp_available INTEGER DEFAULT NULL,
+                http_available INTEGER DEFAULT NULL,
+                anomaly_flag  INTEGER DEFAULT 0,
+                anomaly_types TEXT
+            )
+        """)
+
+        # ── Alerts table ───────────────────────────────────────────────────────
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS alerts (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp    TEXT    NOT NULL DEFAULT (datetime('now')),
+                device_name  TEXT    NOT NULL,
+                device_ip    TEXT    NOT NULL,
+                alert_type   TEXT    NOT NULL,
+                severity     TEXT    NOT NULL CHECK(severity IN ('warning', 'critical', 'info')),
+                message      TEXT    NOT NULL,
+                metric_value REAL,
+                threshold    REAL,
+                resolved     INTEGER DEFAULT 0,
+                resolved_at  TEXT
+            )
+        """)
+
+        # ── Indexes for performance ────────────────────────────────────────────
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_metrics_timestamp
+            ON device_metrics(timestamp DESC)
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_metrics_device
+            ON device_metrics(device_name, timestamp DESC)
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_alerts_timestamp
+            ON alerts(timestamp DESC)
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_alerts_device
+            ON alerts(device_name, timestamp DESC)
+        """)
+
+        conn.commit()
+    print("[DB] Database initialized successfully.")
+
+
+def upsert_device(name: str, ip: str, device_type: str,
+                  description: str = "", tags: str = ""):
+    """Insert or update a device record."""
+    with get_connection() as conn:
+        conn.execute("""
+            INSERT INTO devices (name, ip, type, description, tags, updated_at)
+            VALUES (?, ?, ?, ?, ?, datetime('now'))
+            ON CONFLICT(name) DO UPDATE SET
+                ip = excluded.ip,
+                type = excluded.type,
+                description = excluded.description,
+                tags = excluded.tags,
+                updated_at = excluded.updated_at
+        """, (name, ip, device_type, description, tags))
+        conn.commit()
+
+
+def insert_metric(data: dict):
+    """
+    Insert a single metric record into device_metrics.
+
+    Expected keys in data:
+        device_name, device_ip, device_type, status, latency_ms,
+        cpu_percent, ram_percent, disk_percent, uptime_seconds,
+        net_bytes_sent, net_bytes_recv, rtsp_available,
+        http_available, anomaly_flag, anomaly_types
+    """
+    with get_connection() as conn:
+        conn.execute("""
+            INSERT INTO device_metrics (
+                timestamp, device_name, device_ip, device_type,
+                status, latency_ms, cpu_percent, ram_percent, disk_percent,
+                uptime_seconds, net_bytes_sent, net_bytes_recv,
+                rtsp_available, http_available, anomaly_flag, anomaly_types
+            ) VALUES (
+                datetime('now'), :device_name, :device_ip, :device_type,
+                :status, :latency_ms, :cpu_percent, :ram_percent, :disk_percent,
+                :uptime_seconds, :net_bytes_sent, :net_bytes_recv,
+                :rtsp_available, :http_available, :anomaly_flag, :anomaly_types
+            )
+        """, data)
+        conn.commit()
+
+
+def insert_alert(device_name: str, device_ip: str, alert_type: str,
+                 severity: str, message: str,
+                 metric_value: Optional[float] = None,
+                 threshold: Optional[float] = None):
+    """Insert an alert record."""
+    with get_connection() as conn:
+        conn.execute("""
+            INSERT INTO alerts (
+                timestamp, device_name, device_ip, alert_type,
+                severity, message, metric_value, threshold
+            ) VALUES (
+                datetime('now'), ?, ?, ?, ?, ?, ?, ?
+            )
+        """, (device_name, device_ip, alert_type, severity,
+              message, metric_value, threshold))
+        conn.commit()
+
+
+def get_latest_metrics(limit: int = 1) -> list:
+    """
+    Fetch the most recent metric for each device.
+    Returns a list of Row objects.
+    """
+    with get_connection() as conn:
+        rows = conn.execute("""
+            SELECT m.*
+            FROM device_metrics m
+            INNER JOIN (
+                SELECT device_name, MAX(timestamp) AS max_ts
+                FROM device_metrics
+                GROUP BY device_name
+            ) latest ON m.device_name = latest.device_name
+                      AND m.timestamp = latest.max_ts
+            ORDER BY m.device_name
+        """).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_device_history(device_name: str, hours: int = 24) -> list:
+    """Fetch metric history for a specific device over the last N hours."""
+    with get_connection() as conn:
+        rows = conn.execute("""
+            SELECT *
+            FROM device_metrics
+            WHERE device_name = ?
+              AND timestamp >= datetime('now', ? || ' hours')
+            ORDER BY timestamp ASC
+        """, (device_name, f"-{hours}")).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_all_device_history(hours: int = 24) -> list:
+    """Fetch metric history for all devices over the last N hours."""
+    with get_connection() as conn:
+        rows = conn.execute("""
+            SELECT *
+            FROM device_metrics
+            WHERE timestamp >= datetime('now', ? || ' hours')
+            ORDER BY timestamp ASC
+        """, (f"-{hours}",)).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_recent_alerts(limit: int = 50, device_name: Optional[str] = None) -> list:
+    """Fetch recent alerts, optionally filtered by device."""
+    with get_connection() as conn:
+        if device_name:
+            rows = conn.execute("""
+                SELECT * FROM alerts
+                WHERE device_name = ?
+                ORDER BY timestamp DESC
+                LIMIT ?
+            """, (device_name, limit)).fetchall()
+        else:
+            rows = conn.execute("""
+                SELECT * FROM alerts
+                ORDER BY timestamp DESC
+                LIMIT ?
+            """, (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_uptime_percentage(device_name: str, hours: int = 24) -> float:
+    """Calculate uptime percentage for a device over the last N hours."""
+    with get_connection() as conn:
+        result = conn.execute("""
+            SELECT
+                COUNT(*) AS total,
+                SUM(CASE WHEN status = 'online' THEN 1 ELSE 0 END) AS online_count
+            FROM device_metrics
+            WHERE device_name = ?
+              AND timestamp >= datetime('now', ? || ' hours')
+        """, (device_name, f"-{hours}")).fetchone()
+
+        if result and result["total"] > 0:
+            return round((result["online_count"] / result["total"]) * 100, 2)
+        return 0.0
+
+
+def get_alert_counts(hours: int = 24) -> dict:
+    """Get alert counts grouped by severity for the last N hours."""
+    with get_connection() as conn:
+        rows = conn.execute("""
+            SELECT severity, COUNT(*) as count
+            FROM alerts
+            WHERE timestamp >= datetime('now', ? || ' hours')
+            GROUP BY severity
+        """, (f"-{hours}",)).fetchall()
+        return {r["severity"]: r["count"] for r in rows}
+
+
+def resolve_alert(alert_id: int):
+    """Mark an alert as resolved."""
+    with get_connection() as conn:
+        conn.execute("""
+            UPDATE alerts
+            SET resolved = 1, resolved_at = datetime('now')
+            WHERE id = ?
+        """, (alert_id,))
+        conn.commit()
+
+
+def cleanup_old_data(days: int = 30):
+    """Remove data older than specified days to prevent DB bloat."""
+    with get_connection() as conn:
+        conn.execute("""
+            DELETE FROM device_metrics
+            WHERE timestamp < datetime('now', ? || ' days')
+        """, (f"-{days}",))
+        conn.execute("""
+            DELETE FROM alerts
+            WHERE timestamp < datetime('now', ? || ' days')
+              AND resolved = 1
+        """, (f"-{days}",))
+        conn.commit()
+    print(f"[DB] Cleaned up data older than {days} days.")

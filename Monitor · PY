@@ -1,0 +1,306 @@
+"""
+monitor.py - Core monitoring engine for the network monitoring system.
+
+Runs continuous background threads that:
+  • Ping all devices to determine online/offline status and latency
+  • Collect psutil system metrics from server-type devices (localhost only)
+  • Probe RTSP / HTTP ports on camera-type devices
+  • Feed results to anomaly detection and the alert engine
+  • Persist every snapshot to SQLite via database.py
+
+Usage (standalone):
+    python monitor.py
+
+Or import and call start_monitoring() from another module.
+"""
+
+import time
+import threading
+import logging
+import socket
+import json
+import os
+import sys
+import psutil
+
+# ── Graceful import of ping3 ──────────────────────────────────────────────────
+try:
+    from ping3 import ping as ping3_ping
+    PING3_AVAILABLE = True
+except ImportError:
+    PING3_AVAILABLE = False
+
+import database as db
+import anomaly as anomaly_engine
+import alerts as alert_engine
+from utils import load_config, check_port, format_duration
+
+logger = logging.getLogger("monitor")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+
+# ── Shared in-memory state (read by dashboard) ────────────────────────────────
+# Maps device_name → latest metric dict
+live_state: dict[str, dict] = {}
+_state_lock = threading.Lock()
+
+
+# ── Ping helper ───────────────────────────────────────────────────────────────
+
+def _ping(ip: str, timeout: float = 2.0) -> tuple[bool, float | None]:
+    """
+    Ping a host using ping3 (ICMP) if available, otherwise fall back to
+    a TCP connection to port 80 for latency estimation.
+
+    Returns (is_reachable, latency_ms).
+    """
+    if PING3_AVAILABLE:
+        try:
+            result = ping3_ping(ip, timeout=timeout, unit="ms")
+            if result is None or result is False:
+                return False, None
+            return True, round(float(result), 2)
+        except Exception:
+            pass  # Fall through to TCP fallback
+
+    # TCP fallback — connect to port 80 (or 554 for cameras)
+    start = time.monotonic()
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        result = sock.connect_ex((ip, 80))
+        elapsed = (time.monotonic() - start) * 1000
+        sock.close()
+        if result == 0:
+            return True, round(elapsed, 2)
+    except (socket.error, OSError):
+        pass
+
+    # Last resort: try port 554 (RTSP, common on cameras)
+    start = time.monotonic()
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        result = sock.connect_ex((ip, 554))
+        elapsed = (time.monotonic() - start) * 1000
+        sock.close()
+        if result == 0:
+            return True, round(elapsed, 2)
+    except (socket.error, OSError):
+        pass
+
+    return False, None
+
+
+# ── Localhost detection ───────────────────────────────────────────────────────
+
+def _is_localhost(ip: str) -> bool:
+    """Return True if ip resolves to the local machine."""
+    if ip in ("127.0.0.1", "::1", "localhost"):
+        return True
+    try:
+        local_ips = {info[4][0] for info in
+                     socket.getaddrinfo(socket.gethostname(), None)}
+        return ip in local_ips
+    except Exception:
+        return False
+
+
+# ── psutil metrics collection ─────────────────────────────────────────────────
+
+def _collect_server_metrics() -> dict:
+    """
+    Collect system metrics from the local machine via psutil.
+    Returns a dict with cpu, ram, disk, uptime, and network I/O.
+    """
+    try:
+        cpu  = psutil.cpu_percent(interval=0.5)
+        ram  = psutil.virtual_memory().percent
+        disk = psutil.disk_usage("/").percent
+
+        boot_time   = psutil.boot_time()
+        uptime_secs = time.time() - boot_time
+
+        net_io = psutil.net_io_counters()
+
+        return {
+            "cpu_percent":    cpu,
+            "ram_percent":    ram,
+            "disk_percent":   disk,
+            "uptime_seconds": uptime_secs,
+            "net_bytes_sent": net_io.bytes_sent,
+            "net_bytes_recv": net_io.bytes_recv,
+        }
+    except Exception as exc:
+        logger.error(f"psutil collection failed: {exc}")
+        return {}
+
+
+# ── Per-device monitor function ───────────────────────────────────────────────
+
+def _monitor_device(device: dict, settings: dict):
+    """
+    Poll a single device, collect metrics, detect anomalies, fire alerts,
+    and persist results. Runs once per monitoring cycle.
+    """
+    name    = device["name"]
+    ip      = device["ip"]
+    dtype   = device["type"]
+    rtsp_p  = device.get("rtsp_port", 554)
+    http_p  = device.get("http_port", 80)
+
+    # ── Connectivity ──────────────────────────────────────────────────────────
+    is_online, latency = _ping(ip)
+    status = "online" if is_online else "offline"
+
+    # ── Base metric snapshot ──────────────────────────────────────────────────
+    snapshot: dict = {
+        "device_name":    name,
+        "device_ip":      ip,
+        "device_type":    dtype,
+        "status":         status,
+        "latency_ms":     latency,
+        "cpu_percent":    None,
+        "ram_percent":    None,
+        "disk_percent":   None,
+        "uptime_seconds": None,
+        "net_bytes_sent": None,
+        "net_bytes_recv": None,
+        "rtsp_available": None,
+        "http_available": None,
+        "anomaly_flag":   0,
+        "anomaly_types":  None,
+    }
+
+    # ── Server metrics (local machine only via psutil) ────────────────────────
+    if dtype == "server" and is_online:
+        if _is_localhost(ip):
+            srv = _collect_server_metrics()
+            snapshot.update(srv)
+        else:
+            # Remote server: only ping metrics available without an agent
+            logger.debug(f"[{name}] Remote server — skipping psutil (no agent).")
+
+    # ── Camera port checks ────────────────────────────────────────────────────
+    if dtype == "camera" and is_online:
+        snapshot["rtsp_available"] = check_port(ip, rtsp_p, timeout=2.0)
+        snapshot["http_available"] = check_port(ip, http_p, timeout=2.0)
+        # Degrade status if core services are unreachable
+        if not snapshot["rtsp_available"]:
+            snapshot["status"] = "degraded"
+
+    # ── Anomaly detection ─────────────────────────────────────────────────────
+    anomaly_flag, anomaly_list = anomaly_engine.analyze(snapshot, settings)
+    if anomaly_flag:
+        snapshot["anomaly_flag"]  = 1
+        snapshot["anomaly_types"] = ",".join(a["type"] for a in anomaly_list)
+
+        # Fire alerts (with cooldown)
+        alert_engine.process_anomalies(
+            device_name=name,
+            device_ip=ip,
+            anomalies=anomaly_list,
+            cooldown_seconds=settings.get("alert_cooldown_seconds", 300),
+        )
+
+    # ── Persist to database ───────────────────────────────────────────────────
+    try:
+        db.insert_metric(snapshot)
+    except Exception as exc:
+        logger.error(f"[{name}] DB insert failed: {exc}")
+
+    # ── Update live state ─────────────────────────────────────────────────────
+    with _state_lock:
+        live_state[name] = {**snapshot, "_anomalies": anomaly_list}
+
+    status_icon = "✅" if status == "online" else ("⚠️" if status == "degraded" else "❌")
+    lat_str     = f"{latency:.1f} ms" if latency else "—"
+    logger.info(f"{status_icon} [{name}] {status.upper()} | latency={lat_str}")
+
+
+# ── Monitoring loop ───────────────────────────────────────────────────────────
+
+def _monitoring_loop(devices: list, settings: dict):
+    """
+    Continuously poll all devices in parallel threads.
+    Each cycle starts a short-lived thread per device, waits, then repeats.
+    """
+    interval = settings.get("ping_interval_seconds", 10)
+    logger.info(f"Monitoring loop started — {len(devices)} device(s), "
+                f"interval={interval}s")
+
+    while True:
+        cycle_start = time.monotonic()
+        threads = []
+        for device in devices:
+            t = threading.Thread(
+                target=_monitor_device,
+                args=(device, settings),
+                daemon=True,
+                name=f"mon-{device['name']}",
+            )
+            threads.append(t)
+            t.start()
+
+        for t in threads:
+            t.join(timeout=15)  # Don't block forever on a hung thread
+
+        elapsed = time.monotonic() - cycle_start
+        sleep_for = max(0, interval - elapsed)
+        time.sleep(sleep_for)
+
+
+# ── Public API ────────────────────────────────────────────────────────────────
+
+def start_monitoring(config_path: str = "devices.json") -> threading.Thread:
+    """
+    Load config, initialize database, register devices, and start the
+    background monitoring loop in a daemon thread.
+
+    Returns the thread so callers can check is_alive() if needed.
+    """
+    config   = load_config(config_path)
+    devices  = config["devices"]
+    settings = config["settings"]
+
+    db.init_database()
+
+    # Register devices in the DB
+    for dev in devices:
+        db.upsert_device(
+            name=dev["name"],
+            ip=dev["ip"],
+            device_type=dev["type"],
+            description=dev.get("description", ""),
+            tags=",".join(dev.get("tags", [])),
+        )
+
+    thread = threading.Thread(
+        target=_monitoring_loop,
+        args=(devices, settings),
+        daemon=True,
+        name="monitoring-loop",
+    )
+    thread.start()
+    logger.info("Background monitoring thread started.")
+    return thread
+
+
+# ── Standalone entry point ────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    logger.info("=" * 60)
+    logger.info("  Network Monitoring System — monitor.py")
+    logger.info("=" * 60)
+
+    thread = start_monitoring()
+
+    try:
+        while thread.is_alive():
+            time.sleep(1)
+    except KeyboardInterrupt:
+        logger.info("Monitoring stopped by user.")
+        sys.exit(0)

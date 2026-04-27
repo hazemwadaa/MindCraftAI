@@ -1,0 +1,57 @@
+{
+  "devices": [
+    {
+      "name": "Main Server",
+      "ip": "127.0.0.1",
+      "type": "server",
+      "description": "Primary application server",
+      "tags": ["production", "critical"]
+    },
+    {
+      "name": "Camera Lobby",
+      "ip": "192.168.1.101",
+      "type": "camera",
+      "description": "Lobby entrance IP camera",
+      "rtsp_port": 554,
+      "http_port": 80,
+      "tags": ["security", "entrance"]
+    },
+    {
+      "name": "Camera Parking",
+      "ip": "192.168.1.102",
+      "type": "camera",
+      "description": "Parking lot IP camera",
+      "rtsp_port": 554,
+      "http_port": 80,
+      "tags": ["security", "outdoor"]
+    },
+    {
+      "name": "Backup Server",
+      "ip": "192.168.1.10",
+      "type": "server",
+      "description": "Backup and storage server",
+      "tags": ["backup", "storage"]
+    },
+    {
+      "name": "Camera Office",
+      "ip": "192.168.1.103",
+      "type": "camera",
+      "description": "Office area IP camera",
+      "rtsp_port": 554,
+      "http_port": 443,
+      "tags": ["security", "indoor"]
+    }
+  ],
+  "settings": {
+    "ping_interval_seconds": 10,
+    "metrics_interval_seconds": 15,
+    "alert_cooldown_seconds": 300,
+    "latency_threshold_ms": 200,
+    "cpu_threshold_percent": 85,
+    "ram_threshold_percent": 90,
+    "disk_threshold_percent": 90,
+    "offline_threshold_seconds": 30,
+    "flap_detection_window": 5,
+    "flap_detection_count": 3
+  }
+}

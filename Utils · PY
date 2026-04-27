@@ -1,0 +1,203 @@
+"""
+utils.py - Utility / helper functions for the network monitoring system.
+Covers config loading, port checking, formatting helpers, and rolling stats.
+"""
+
+import json
+import socket
+import os
+import time
+from collections import deque
+from typing import Optional
+from datetime import datetime, timedelta
+
+
+# ── Configuration loader ───────────────────────────────────────────────────────
+
+def load_config(path: str = "devices.json") -> dict:
+    """
+    Load and return the device configuration from a JSON file.
+    Returns an empty dict with safe defaults if the file is missing.
+    """
+    defaults = {
+        "devices": [],
+        "settings": {
+            "ping_interval_seconds": 10,
+            "metrics_interval_seconds": 15,
+            "alert_cooldown_seconds": 300,
+            "latency_threshold_ms": 200,
+            "cpu_threshold_percent": 85,
+            "ram_threshold_percent": 90,
+            "disk_threshold_percent": 90,
+            "offline_threshold_seconds": 30,
+            "flap_detection_window": 5,
+            "flap_detection_count": 3,
+        }
+    }
+    if not os.path.exists(path):
+        print(f"[Utils] Config file not found at '{path}'. Using defaults.")
+        return defaults
+
+    with open(path, "r") as f:
+        data = json.load(f)
+
+    # Merge settings so missing keys fall back to defaults
+    merged_settings = {**defaults["settings"], **data.get("settings", {})}
+    data["settings"] = merged_settings
+    return data
+
+
+# ── Network helpers ────────────────────────────────────────────────────────────
+
+def check_port(ip: str, port: int, timeout: float = 2.0) -> bool:
+    """
+    Attempt a TCP connection to ip:port.
+    Returns True if the port is reachable, False otherwise.
+    """
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        result = sock.connect_ex((ip, port))
+        sock.close()
+        return result == 0
+    except (socket.error, OSError):
+        return False
+
+
+def resolve_hostname(ip: str) -> Optional[str]:
+    """Attempt reverse DNS lookup; return hostname or None."""
+    try:
+        return socket.gethostbyaddr(ip)[0]
+    except socket.herror:
+        return None
+
+
+# ── Rolling statistics tracker ─────────────────────────────────────────────────
+
+class RollingStats:
+    """
+    Lightweight rolling-window statistics tracker.
+    Stores the last N values and computes mean / std-dev for spike detection.
+    """
+
+    def __init__(self, window: int = 20):
+        self.window = window
+        self._data: deque = deque(maxlen=window)
+
+    def push(self, value: float):
+        """Add a new observation."""
+        if value is not None:
+            self._data.append(float(value))
+
+    def mean(self) -> Optional[float]:
+        if not self._data:
+            return None
+        return sum(self._data) / len(self._data)
+
+    def std(self) -> Optional[float]:
+        if len(self._data) < 2:
+            return None
+        m = self.mean()
+        variance = sum((x - m) ** 2 for x in self._data) / len(self._data)
+        return variance ** 0.5
+
+    def is_spike(self, value: float, sensitivity: float = 2.5) -> bool:
+        """
+        Return True if value deviates more than `sensitivity` standard
+        deviations from the rolling mean (z-score spike detection).
+        """
+        m = self.mean()
+        s = self.std()
+        if m is None or s is None or s == 0:
+            return False
+        z_score = abs(value - m) / s
+        return z_score > sensitivity
+
+    def __len__(self):
+        return len(self._data)
+
+
+# ── Flap detector ──────────────────────────────────────────────────────────────
+
+class FlapDetector:
+    """
+    Detects rapid online/offline status changes (flapping).
+    Stores the last `window` status transitions and flags when the number
+    of changes exceeds `threshold` within that window.
+    """
+
+    def __init__(self, window: int = 5, threshold: int = 3):
+        self.window = window
+        self.threshold = threshold
+        self._history: deque = deque(maxlen=window)
+        self._last_status: Optional[str] = None
+
+    def update(self, status: str) -> bool:
+        """
+        Update with the current status.
+        Returns True if flapping is detected.
+        """
+        if self._last_status is not None and status != self._last_status:
+            self._history.append(time.time())
+        self._last_status = status
+
+        # Count transitions within the window
+        if len(self._history) >= self.threshold:
+            return True
+        return False
+
+
+# ── Formatting helpers ─────────────────────────────────────────────────────────
+
+def format_duration(seconds: Optional[float]) -> str:
+    """Convert seconds to a human-readable 'Xd Xh Xm Xs' string."""
+    if seconds is None or seconds < 0:
+        return "N/A"
+    seconds = int(seconds)
+    days, remainder = divmod(seconds, 86400)
+    hours, remainder = divmod(remainder, 3600)
+    minutes, secs = divmod(remainder, 60)
+    parts = []
+    if days:
+        parts.append(f"{days}d")
+    if hours:
+        parts.append(f"{hours}h")
+    if minutes:
+        parts.append(f"{minutes}m")
+    parts.append(f"{secs}s")
+    return " ".join(parts)
+
+
+def format_bytes(num_bytes: Optional[float]) -> str:
+    """Convert byte count to human-readable string (KB/MB/GB)."""
+    if num_bytes is None:
+        return "N/A"
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(num_bytes) < 1024.0:
+            return f"{num_bytes:.1f} {unit}"
+        num_bytes /= 1024.0
+    return f"{num_bytes:.1f} PB"
+
+
+def status_emoji(status: str) -> str:
+    """Return a colored emoji for a given status string."""
+    return {"online": "🟢", "offline": "🔴", "degraded": "🟡"}.get(status, "⚪")
+
+
+def severity_color(severity: str) -> str:
+    """Map severity to a hex color string."""
+    return {
+        "info":     "#4a9eff",
+        "warning":  "#f59e0b",
+        "critical": "#ef4444",
+    }.get(severity, "#94a3b8")
+
+
+def now_iso() -> str:
+    """Return the current UTC time as an ISO-8601 string."""
+    return datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def hours_ago(hours: int) -> str:
+    """Return the ISO-8601 timestamp for N hours ago."""
+    return (datetime.utcnow() - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")

@@ -1,0 +1,193 @@
+"""
+anomaly.py - Anomaly detection engine for the network monitoring system.
+
+Combines three complementary detection strategies:
+  1. Rule-based threshold checks (hard limits)
+  2. Rolling-average spike detection (z-score)
+  3. Flap detection (rapid online/offline cycling)
+"""
+
+from typing import Optional
+from utils import RollingStats, FlapDetector
+
+
+# ── Per-metric rolling stats trackers (keyed by device name) ──────────────────
+_rolling: dict[str, dict[str, RollingStats]] = {}
+_flap:    dict[str, FlapDetector]            = {}
+
+
+def _get_rolling(device_name: str, metric: str) -> RollingStats:
+    """Retrieve or lazily create a RollingStats tracker."""
+    if device_name not in _rolling:
+        _rolling[device_name] = {}
+    if metric not in _rolling[device_name]:
+        _rolling[device_name][metric] = RollingStats(window=20)
+    return _rolling[device_name][metric]
+
+
+def _get_flap(device_name: str,
+              window: int = 5, threshold: int = 3) -> FlapDetector:
+    """Retrieve or lazily create a FlapDetector."""
+    if device_name not in _flap:
+        _flap[device_name] = FlapDetector(window=window, threshold=threshold)
+    return _flap[device_name]
+
+
+# ── Main analysis function ─────────────────────────────────────────────────────
+
+def analyze(metrics: dict, settings: dict) -> tuple[bool, list[dict]]:
+    """
+    Analyze a single metric snapshot for a device.
+
+    Parameters
+    ----------
+    metrics : dict
+        Current metric snapshot from monitor.py.
+        Expected keys: device_name, device_ip, device_type, status,
+                       latency_ms, cpu_percent, ram_percent, disk_percent,
+                       rtsp_available, http_available.
+    settings : dict
+        Threshold settings loaded from devices.json.
+
+    Returns
+    -------
+    anomaly_flag : bool
+        True if any anomaly was detected.
+    anomaly_list : list[dict]
+        List of anomaly dicts with keys: type, severity, message,
+        metric_value, threshold.
+    """
+    name   = metrics["device_name"]
+    ip     = metrics["device_ip"]
+    status = metrics.get("status", "offline")
+    dtype  = metrics.get("device_type", "server")
+    anomalies: list[dict] = []
+
+    # ── 1. Offline / downtime check ───────────────────────────────────────────
+    if status == "offline":
+        anomalies.append({
+            "type":         "DEVICE_OFFLINE",
+            "severity":     "critical",
+            "message":      f"{name} ({ip}) is OFFLINE.",
+            "metric_value": None,
+            "threshold":    None,
+        })
+
+    # ── 2. Flap detection ─────────────────────────────────────────────────────
+    fd = _get_flap(
+        name,
+        window=settings.get("flap_detection_window", 5),
+        threshold=settings.get("flap_detection_count", 3),
+    )
+    if fd.update(status):
+        anomalies.append({
+            "type":         "STATUS_FLAPPING",
+            "severity":     "warning",
+            "message":      f"{name} is rapidly toggling online/offline (network instability).",
+            "metric_value": None,
+            "threshold":    None,
+        })
+
+    # ── 3. Latency check ──────────────────────────────────────────────────────
+    latency = metrics.get("latency_ms")
+    if latency is not None:
+        lat_tracker = _get_rolling(name, "latency_ms")
+        lat_tracker.push(latency)
+        thresh_lat = settings.get("latency_threshold_ms", 200)
+
+        if latency > thresh_lat:
+            anomalies.append({
+                "type":         "HIGH_LATENCY",
+                "severity":     "warning",
+                "message":      f"{name} latency is {latency:.1f} ms (threshold: {thresh_lat} ms).",
+                "metric_value": latency,
+                "threshold":    thresh_lat,
+            })
+        elif lat_tracker.is_spike(latency):
+            mean = lat_tracker.mean()
+            anomalies.append({
+                "type":         "LATENCY_SPIKE",
+                "severity":     "warning",
+                "message":      (f"{name} latency spike detected: {latency:.1f} ms "
+                                 f"(rolling avg: {mean:.1f} ms)."),
+                "metric_value": latency,
+                "threshold":    mean,
+            })
+
+    # ── 4. Server-specific metric checks ─────────────────────────────────────
+    if dtype == "server" and status == "online":
+        cpu  = metrics.get("cpu_percent")
+        ram  = metrics.get("ram_percent")
+        disk = metrics.get("disk_percent")
+
+        # CPU
+        if cpu is not None:
+            cpu_tracker = _get_rolling(name, "cpu_percent")
+            cpu_tracker.push(cpu)
+            thresh_cpu = settings.get("cpu_threshold_percent", 85)
+            if cpu > thresh_cpu:
+                anomalies.append({
+                    "type":         "HIGH_CPU",
+                    "severity":     "critical" if cpu > 95 else "warning",
+                    "message":      f"{name} CPU usage is {cpu:.1f}% (threshold: {thresh_cpu}%).",
+                    "metric_value": cpu,
+                    "threshold":    thresh_cpu,
+                })
+            elif cpu_tracker.is_spike(cpu):
+                mean = cpu_tracker.mean()
+                anomalies.append({
+                    "type":         "CPU_SPIKE",
+                    "severity":     "warning",
+                    "message":      (f"{name} CPU spike: {cpu:.1f}% "
+                                     f"(rolling avg: {mean:.1f}%)."),
+                    "metric_value": cpu,
+                    "threshold":    mean,
+                })
+
+        # RAM
+        if ram is not None:
+            ram_tracker = _get_rolling(name, "ram_percent")
+            ram_tracker.push(ram)
+            thresh_ram = settings.get("ram_threshold_percent", 90)
+            if ram > thresh_ram:
+                anomalies.append({
+                    "type":         "HIGH_RAM",
+                    "severity":     "critical" if ram > 97 else "warning",
+                    "message":      f"{name} RAM usage is {ram:.1f}% (threshold: {thresh_ram}%).",
+                    "metric_value": ram,
+                    "threshold":    thresh_ram,
+                })
+
+        # Disk
+        if disk is not None:
+            thresh_disk = settings.get("disk_threshold_percent", 90)
+            if disk > thresh_disk:
+                anomalies.append({
+                    "type":         "HIGH_DISK",
+                    "severity":     "critical" if disk > 97 else "warning",
+                    "message":      f"{name} disk usage is {disk:.1f}% (threshold: {thresh_disk}%).",
+                    "metric_value": disk,
+                    "threshold":    thresh_disk,
+                })
+
+    # ── 5. Camera-specific checks ─────────────────────────────────────────────
+    if dtype == "camera" and status == "online":
+        if metrics.get("rtsp_available") is False:
+            anomalies.append({
+                "type":         "RTSP_UNAVAILABLE",
+                "severity":     "critical",
+                "message":      f"{name} RTSP stream (port 554) is unreachable.",
+                "metric_value": None,
+                "threshold":    None,
+            })
+        if metrics.get("http_available") is False:
+            anomalies.append({
+                "type":         "HTTP_UNAVAILABLE",
+                "severity":     "warning",
+                "message":      f"{name} HTTP/HTTPS panel is unreachable.",
+                "metric_value": None,
+                "threshold":    None,
+            })
+
+    anomaly_flag = len(anomalies) > 0
+    return anomaly_flag, anomalies
